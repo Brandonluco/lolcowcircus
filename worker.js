@@ -596,11 +596,14 @@ async function fetchLatestVideoIds(channelIds, env) {
 
     const uploadsPlaylistId = "UU" + channelId.slice(2);
 
+    // Manual redirects are supported by our Worker compatibility date and
+    // prevent extra requests; non-2xx responses are handled as failures.
+
     try {
 
       const playlistRes = await fetch(
         `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=1&playlistId=${encodeURIComponent(uploadsPlaylistId)}&key=${env.YOUTUBE_API_KEY}`,
-        { redirect: "error" }
+        { redirect: "manual" }
       );
 
       const playlistData = await playlistRes.json();
@@ -641,7 +644,7 @@ async function fetchVideoSnippets(videoIds, env) {
 
       const videoRes = await fetch(
         `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${chunk.map(encodeURIComponent).join(",")}&key=${env.YOUTUBE_API_KEY}`,
-        { redirect: "error" }
+        { redirect: "manual" }
       );
 
       const videoData = await videoRes.json();
@@ -798,7 +801,7 @@ async function getKickAppToken(env) {
 
     const res = await fetch("https://id.kick.com/oauth/token", {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded"
       },
@@ -835,7 +838,7 @@ async function checkKickLive(slug, token) {
     const res = await fetch(
       `https://api.kick.com/public/v1/channels?slug=${encodeURIComponent(slug)}`,
       {
-        redirect: "error",
+        redirect: "manual",
         headers: {
           "Authorization": `Bearer ${token}`
         }

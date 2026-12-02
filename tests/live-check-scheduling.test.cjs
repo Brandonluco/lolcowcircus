@@ -36,11 +36,12 @@ async function runTests(source, URLSearchParamsImpl) {
     const cron = platform === "youtube" ? "*/15 * * * *" : "2,9,17,24,32,39,47,54 * * * *";
     const respond = (data, status = 200) => ({ok: status === 200, status, json: async () => data});
     const mockFetch = async (url, options) => {
-      assert(options.redirect === "error", "API redirects must not add requests");
+      assert(options.redirect === "manual", "Use Workers-compatible manual redirects; never follow redirects");
       calls.push(url);
       if (url.includes("/playlistItems?")) {
         const id = Number(url.match(/playlistId=UU(\d+)/)[1]);
         if (id === 0) return respond({error: "playlistNotFound"}, 404);
+        if (id === 12) return respond({}, 302);
         return respond({items:[{snippet:{resourceId:{videoId:"v"+id}}}]});
       }
       if (url.includes("/youtube/v3/videos?")) {
@@ -51,6 +52,7 @@ async function runTests(source, URLSearchParamsImpl) {
       if (url.includes("/channels?")) {
         const id = Number(url.match(/slug=slug(\d+)/)[1]);
         if (id === 0) return respond({}, 503);
+        if (id === 12) return respond({}, 302);
         if (id === 2) throw Error("network unavailable");
         return respond({data:[{stream:{is_live:id !== 8}}]});
       }
@@ -77,7 +79,7 @@ async function runTests(source, URLSearchParamsImpl) {
     const checked = calls.filter(url=>url.includes("/playlistItems?")||url.includes("/channels?")).map(url=>Number(url.match(platform==="youtube"?/playlistId=UU(\d+)/:/slug=slug(\d+)/)[1]));
     assert(checked.length===25, "Wrong shard size");
     if (checked.includes(0)) {
-      assert(!updates.some(w=>w.id===0||w.id===4), "Failed channel should not be written");
+      assert(!updates.some(w=>w.id===0||w.id===4||w.id===12), "Failed or redirected channel should not be written");
       assert(updates.some(w=>w.id===10), "Later channel starved after failure");
       if(platform==="kick") {
         assert(!updates.some(w=>w.id===2||w.id===6), "Network failure/dismissal changed Kick status");
