@@ -30,11 +30,12 @@ tag = "v1"
 new_sqlite_classes = ["ChatRoom"]
 
 [triggers]
-# Checks every YouTube streamer's live status every 15 minutes. Bumped up
-# from 5 minutes, alongside batching the videos.list API call, after the
-# YouTube Data API's free daily quota started running out some evenings —
-# see the comment on updateYoutubeLiveStatuses in worker.js for the math.
-crons = ["*/15 * * * *"]
+# YouTube rotates through two bounded shards every 15 minutes (30 minutes
+# per channel). Instagram expiry keeps its original 15-minute cadence.
+# Kick uses an independent invocation at two offsets per 15 minutes, so
+# two bounded shards cover its roster every 15 minutes.
+# Keep these expressions in sync with worker.js's scheduled handler.
+crons = ["*/15 * * * *", "2,9,17,24,32,39,47,54 * * * *"]
 
 [observability]
 enabled = true
