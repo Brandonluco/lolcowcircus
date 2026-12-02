@@ -562,6 +562,17 @@ function chunkArray(arr, size) {
   return chunks;
 }
 
+// Stable, balanced round-robin shards. Each invocation makes at most 30
+// channel calls plus one batched video lookup or one Kick token request.
+// Two shards cover up to 60 channels per platform; larger rosters rotate
+// through additional shards rather than exceeding the free-tier budget.
+function selectLiveCheckShard(rows, scheduledTime, intervalMinutes) {
+  const shardCount = Math.max(2, Math.ceil(rows.length / 30));
+  const slot = Math.floor(scheduledTime / (intervalMinutes * 60_000));
+  const shardIndex = slot % shardCount;
+  return { rows: rows.filter((_, index) => index % shardCount === shardIndex), shardIndex, shardCount };
+}
+
 // Finds each channel's most recently uploaded video via the "uploads
 // playlist" trick (a channel's uploads playlist ID is always its channel ID
 // with the leading "UC" swapped for "UU"), so no extra channels.list call
@@ -588,7 +599,8 @@ async function fetchLatestVideoIds(channelIds, env) {
     try {
 
       const playlistRes = await fetch(
-        `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=1&playlistId=${encodeURIComponent(uploadsPlaylistId)}&key=${env.YOUTUBE_API_KEY}`
+        `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=1&playlistId=${encodeURIComponent(uploadsPlaylistId)}&key=${env.YOUTUBE_API_KEY}`,
+        { redirect: "error" }
       );
 
       const playlistData = await playlistRes.json();
@@ -628,7 +640,8 @@ async function fetchVideoSnippets(videoIds, env) {
     try {
 
       const videoRes = await fetch(
-        `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${chunk.map(encodeURIComponent).join(",")}&key=${env.YOUTUBE_API_KEY}`
+        `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${chunk.map(encodeURIComponent).join(",")}&key=${env.YOUTUBE_API_KEY}`,
+        { redirect: "error" }
       );
 
       const videoData = await videoRes.json();
@@ -654,34 +667,35 @@ async function fetchVideoSnippets(videoIds, env) {
 
 }
 
-// Loops over every streamer with a YouTube channel ID on file and refreshes
+// Rotates over a bounded shard of streamers with a YouTube channel ID and refreshes
 // their cached live status AND latest-video info in D1. Called on a
 // schedule (see wrangler.toml).
 //
-// Quota cost per run is now ~1 unit per channel (the playlistItems.list
-// lookup) plus 1 more unit per 50 channels (the batched videos.list call) —
-// down from 2 units per channel before. For 20 YouTube streamers that's
-// ~21 units per run instead of ~40, which at a 15-minute interval
-// (96 runs/day) comes to roughly 2,000 units/day, well under the free
-// 10,000/day ceiling with real room to grow the roster further.
-async function updateYoutubeLiveStatuses(env) {
+// Each run costs at most 30 playlist lookups and one batched videos.list.
+// With two shards, every channel is checked every 30 minutes (48 times/day),
+// preserving YouTube's daily quota and Cloudflare's per-invocation budget.
+async function updateYoutubeLiveStatuses(env, scheduledTime) {
 
   if (!env.YOUTUBE_API_KEY) {
     console.log("YOUTUBE_API_KEY not set — skipping YouTube check");
     return;
   }
 
-  const { results } = await env.DB
+  const { results: allStreamers } = await env.DB
     .prepare(
       `
       SELECT id, embed_channel_id, youtube_live_video_id, latest_video_id, youtube_live_dismissed_video_id
       FROM streamers
       WHERE embed_channel_id IS NOT NULL
       AND TRIM(embed_channel_id) != ''
+      ORDER BY id
       `
     )
     .all();
 
+  const { rows: results, shardIndex, shardCount } = selectLiveCheckShard(allStreamers, scheduledTime, 15);
+  console.log(`YouTube live-check shard ${shardIndex + 1}/${shardCount}: ${results.length}/${allStreamers.length} channels, at most ${results.length + 1} external requests`);
+  if (shardCount > 2) console.warn("YouTube roster exceeds 60 channels; full rotation now exceeds 30 minutes");
   if (results.length === 0) {
     return;
   }
@@ -745,27 +759,31 @@ async function updateYoutubeLiveStatuses(env) {
 
     const now = new Date().toISOString();
 
-    await env.DB
-      .prepare(
-        `
-        UPDATE streamers
-        SET youtube_live_video_id = ?,
-            youtube_checked_at = ?,
-            last_live_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_live_at END,
-            latest_video_id = ?,
-            latest_video_published_at = ?
-        WHERE id = ?
-        `
-      )
-      .bind(
-        liveVideoId,
-        now,
-        liveVideoId, now,
-        latestVideoId,
-        publishedAt,
-        streamer.id
-      )
-      .run();
+    try {
+      await env.DB
+        .prepare(
+          `
+          UPDATE streamers
+          SET youtube_live_video_id = ?,
+              youtube_checked_at = ?,
+              last_live_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_live_at END,
+              latest_video_id = ?,
+              latest_video_published_at = ?
+          WHERE id = ?
+          `
+        )
+        .bind(
+          liveVideoId,
+          now,
+          liveVideoId, now,
+          latestVideoId,
+          publishedAt,
+          streamer.id
+        )
+        .run();
+    } catch (err) {
+      console.log("YouTube status write failed for", streamer.id, err.message);
+    }
 
   }
 
@@ -780,6 +798,7 @@ async function getKickAppToken(env) {
 
     const res = await fetch("https://id.kick.com/oauth/token", {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded"
       },
@@ -816,6 +835,7 @@ async function checkKickLive(slug, token) {
     const res = await fetch(
       `https://api.kick.com/public/v1/channels?slug=${encodeURIComponent(slug)}`,
       {
+        redirect: "error",
         headers: {
           "Authorization": `Bearer ${token}`
         }
@@ -823,19 +843,25 @@ async function checkKickLive(slug, token) {
     );
 
     if (!res.ok) {
-      return false;
+      console.log("Kick live check failed for", slug, "status", res.status);
+      return null;
     }
 
     const data = await res.json();
 
     const channel = data.data && data.data[0];
 
-    return Boolean(channel && channel.stream && channel.stream.is_live);
+    if (!channel) {
+      console.log("Kick live check returned no channel for", slug);
+      return null;
+    }
+
+    return Boolean(channel.stream && channel.stream.is_live);
 
   } catch (err) {
 
     console.log("Kick live check failed for", slug, err.message);
-    return false;
+    return null;
 
   }
 
@@ -843,18 +869,22 @@ async function checkKickLive(slug, token) {
 
 // Checks a Kick-primary streamer or any streamer with a configured Kick channel.
 // The primary platform does not determine whether a secondary channel is checked.
-async function updateKickLiveStatuses(env) {
+async function updateKickLiveStatuses(env, scheduledTime) {
 
-  const { results } = await env.DB
+  const { results: allStreamers } = await env.DB
     .prepare(
       `
       SELECT id, platform, channel, kick_channel, kick_is_live, kick_live_dismissed FROM streamers
       WHERE (kick_channel IS NOT NULL AND TRIM(kick_channel) != '')
          OR platform LIKE '%kick%'
+      ORDER BY id
       `
     )
     .all();
 
+  const { rows: results, shardIndex, shardCount } = selectLiveCheckShard(allStreamers, scheduledTime, 7.5);
+  console.log(`Kick live-check shard ${shardIndex + 1}/${shardCount}: ${results.length}/${allStreamers.length} channels, at most ${results.length + 1} external requests`);
+  if (shardCount > 2) console.warn("Kick roster exceeds 60 channels; full rotation now exceeds 15 minutes");
   if (results.length === 0) {
     return;
   }
@@ -880,6 +910,7 @@ async function updateKickLiveStatuses(env) {
     }
 
     const apiLive = await checkKickLive(slug, token);
+    if (apiLive === null) continue; // Unknown is not offline; preserve status and dismissal.
 
     // The admin's "Clear Live Badge" button sets kick_live_dismissed. While
     // Kick's API still says live, keep the badge off; once Kick reports
@@ -907,25 +938,29 @@ async function updateKickLiveStatuses(env) {
 
     const now = new Date().toISOString();
 
-    await env.DB
-      .prepare(
-        `
-        UPDATE streamers
-        SET kick_is_live = ?,
-            kick_checked_at = ?,
-            last_live_at = CASE WHEN ? THEN ? ELSE last_live_at END,
-            kick_live_dismissed = ?
-        WHERE id = ?
-        `
-      )
-      .bind(
-        isLive ? 1 : 0,
-        now,
-        isLive ? 1 : 0, now,
-        clearDismissal ? 0 : (dismissed ? 1 : 0),
-        streamer.id
-      )
-      .run();
+    try {
+      await env.DB
+        .prepare(
+          `
+          UPDATE streamers
+          SET kick_is_live = ?,
+              kick_checked_at = ?,
+              last_live_at = CASE WHEN ? THEN ? ELSE last_live_at END,
+              kick_live_dismissed = ?
+          WHERE id = ?
+          `
+        )
+        .bind(
+          isLive ? 1 : 0,
+          now,
+          isLive ? 1 : 0, now,
+          clearDismissal ? 0 : (dismissed ? 1 : 0),
+          streamer.id
+        )
+        .run();
+    } catch (err) {
+      console.log("Kick status write failed for", streamer.id, err.message);
+    }
 
   }
 
@@ -1101,9 +1136,19 @@ export default {
 
   // Runs on the cron schedule defined in wrangler.toml.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(updateYoutubeLiveStatuses(env));
-    ctx.waitUntil(updateKickLiveStatuses(env));
-    ctx.waitUntil(expireStaleInstagramLive(env));
+    // Distinct cron events are distinct Worker invocations. waitUntil alone
+    // does not provide a separate external-subrequest budget.
+    switch (event.cron) {
+      case "*/15 * * * *":
+        ctx.waitUntil(updateYoutubeLiveStatuses(env, event.scheduledTime));
+        ctx.waitUntil(expireStaleInstagramLive(env));
+        break;
+      case "2,9,17,24,32,39,47,54 * * * *":
+        ctx.waitUntil(updateKickLiveStatuses(env, event.scheduledTime));
+        break;
+      default:
+        console.warn("Unexpected live-check cron:", event.cron);
+    }
   },
 
   // Public read-only endpoints that every homepage visit hits and that
